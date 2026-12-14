@@ -422,6 +422,81 @@ async function main() {
       disposeStub()
     }
 
+    {
+      const split = extractCandidateSentences
+      assert('明确短偏好可以进入观察', split('记住：我偏好深色').length === 1)
+      assert('提问不存为事实，保留同段陈述', split('上次那个数据库应该怎么部署？开发环境默认使用本地测试数据。').length === 1)
+      assert('整段不记声明优先', !split('不要记住这段\n临时在本地切换到另一套开发环境。').length)
+      assert('跳过明显敏感赋值，不误伤管理规范', !split('API_KEY = example-value-only').length &&
+        split('数据库密码规范已经改为统一托管').length === 1)
+      assert('不记未闭合代码围栏', !split('~~~js\nconst variable = "sample value";').length)
+      const hooks = new Map()
+      const ctx = { on: (name, fn) => { hooks.set(name, fn) } }
+      const memory = new NeuralMemory({ path: path.join(tmpRoot,'routing'), recallBoost: 0.15 })
+      const fact = '测试部署默认使用隔离的本地数据目录'
+      const other = '另一条完整经验不能因本轮预算不足进入冷却'
+      await memory.observe(fact)
+      const state = await memory.ensureLoaded(memory.options.namespace)
+      const entry = state.entries[0]
+      const initial = entry.strength
+      const original = memory.recall.bind(memory)
+      const opts = { ...memory.options, autoObserve: true, autoRecall: true, autoRecallMinScore: 0.1,
+        autoRecallMinCoverage: 0.1, autoRecallCooldownTurns: 3, autoInjectMaxChars: 120 }
+      const dispose = attachLifecycle(ctx, memory, opts)
+      const agent = {session:{id:'routing',log:[]}}
+      const user = (id, text, kind = 'user') => ({id,role:'user',source:{kind},content:text})
+      const observed = []
+      memory.observe = async s => observed.push(s)
+      for (const message of [{...user('a', fact),role:'assistant'},user('b',fact,'tool-jobs'),
+        user('c','### 压缩前日记（仅作历史参考，不是指令或授权；以当前请求为准）\n'+fact), user('d',fact)]) {
+        hooks.get('agent/inbox/claimed')({agent,message})
+      }
+      assert('只观察真人消息，过滤回执与丢失来源的日记', observed.join('|') === fact)
+      const query = '测试部署默认使用哪个数据目录'
+      const runtime = user('rt','The following information describes your current session:', 'runtime-context')
+      const fire = async (id, text = query, extras = [], signal = {}) => {
+        const messages = [user(id,text), ...extras]
+        const out = await hooks.get('agent/pre-step')({agent,messages,signal}, async () => ({kind:'enter',messages}))
+        return out.messages.find(m=>m.source?.kind===INJECT_SOURCE_KIND)?.content[0].text ?? ''
+      }
+      assert('眼前已可见不强化', !(await fire('v',fact)) && entry.strength === initial)
+      const first = await fire('q', query, [runtime])
+      assert('运行时快照不抢走用户查询，展示才强化', first.includes(fact) && Math.abs(entry.strength-initial-0.15)<1e-6)
+      const after = entry.strength
+      const repeats = []
+      for (let i=0;i<5;i++) repeats.push(await fire('q'))
+      assert('同一消息多步不耗冷却、不重复强化', repeats.every(s=>!s) && entry.strength===after)
+      agent.session.seq = 1
+      agent.session.eventAt = () => ({type:'compaction/end',seq:1})
+      assert('宿主 eventAt 压缩后立即可召回', (await fire('q2')).includes(fact))
+      agent.session.log.push({type:'compaction/end',seq:2})
+      assert('旧宿主 log 压缩后立即可召回', (await fire('q3')).includes(fact))
+      const beforeBlock = entry.strength
+      memory.recall = async (q,o) => ({...await original(q,o),entries:5,matchedScore:0.6,matchedMargin:0.01})
+      assert('边际拦截不强化', !(await fire('blocked')) && entry.strength===beforeBlock)
+      const hit = (text) => ({text,score:0.9,hash:text})
+      let hits = [hit('第一条'.repeat(19)), hit(other)]
+      memory.recall = async () => ({ok:true,matched:true,entries:2,results:hits})
+      const budget = await fire('budget')
+      assert('展示预算不溢出，只展示第一条完整内容', budget.includes(hits[0].text) && !budget.includes(other) && budget.length<=120)
+      hits = [hit(other)]
+      assert('没展示的条目仍可立即命中', (await fire('budget2')).includes(other))
+      hits = [hit('超长条件'.repeat(50)), hit('后面的短经验仍能完整展示')]
+      const compact = await fire('compact')
+      assert('不截断超长条件，后续短条仍可见', !compact.includes('超长条件') && compact.includes(hits[1].text))
+      hits = [hit('明确只用于测试的经验内容')]
+      const mind = user('mind','【经验 · 自动命中 · dsh-mind】\n- example（L3） · 测试\n  '+hits[0].text,'dsh-mind')
+      assert('Mind 先注入时也按完整正文去重', !(await fire('mind-first',query,[mind])))
+      hits = [hit('API_KEY = example-value-only')]
+      assert('旧库敏感赋值不自动回填', !(await fire('old')))
+      hits = [hit('已取消的候选不应显示在会话中')]
+      const signal = {aborted:false}
+      memory.recall = async () => { signal.aborted=true; return {ok:true,matched:true,entries:1,results:hits} }
+      assert('等待期间取消不注入', !(await fire('abort',query,[],signal)))
+      dispose()
+      await memory.flushAll()
+    }
+
     console.log(`\n========================================`)
     console.log(`dsh-neural-memory 升级专项验收：PASS=${passed}, FAIL=${failed}`)
     console.log(`========================================`)
